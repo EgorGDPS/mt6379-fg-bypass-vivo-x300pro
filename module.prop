@@ -1,0 +1,6 @@
+id=mt6379_fg_bypass
+name=MT6379 PMIC Fuel Gauge Bypass (vivo X300 Pro)
+version=v3.2
+versionCode=320
+author=egorf
+description=Kernel kprobe (mt6379_vbat_hook.ko) feeds real MT6379 VBAT, total IBAT (buck+CP), and OCV SOC into vfcs_sh366101 for native 9V/FlashCharge + OVP/OCP/OTP watchdog.

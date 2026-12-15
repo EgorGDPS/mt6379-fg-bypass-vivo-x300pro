@@ -1,0 +1,6 @@
+app/build/
+app/*.keystore
+app/MT6379Diag.apk
+kmod/*.o
+kmod/mt6379_vbat_hook.ko
+*.zip
