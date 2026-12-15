@@ -35,10 +35,25 @@ RESUME_DIE_C=65
 WARM_DIE_C=65
 USER_IBAT_UNLIM=15600 # mA (matches stock DCHG_FCC FCHG_DEFAULT_EVENT=15600 mA for full 90W FlashCharge)
 USER_IBAT_WARM=4000   # mA when warm
+ADC_STALE_SEC=15      # If no valid/fresh VBAT read for >=15s -> spam 5s -> cut charging
+ADC_RETRY_COUNT=20    # 20 x 0.25s = 5s spam retry
+SIM_STALE_FILE="/data/adb/mt6379_sim_stale"
 R_INT_MOHM=75
 
 log() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') [fg_bypass] $*"
+}
+
+notify_fault() {
+    am broadcast -n com.egorf.mt6379diag/.FaultReceiver \
+        -a com.egorf.mt6379diag.ACTION_FAULT \
+        --es fault "$1" --es detail "$2" >/dev/null 2>&1 &
+}
+
+notify_cleared() {
+    am broadcast -n com.egorf.mt6379diag/.FaultReceiver \
+        -a com.egorf.mt6379diag.ACTION_CLEARED \
+        --es fault "OK" --es detail "$1" >/dev/null 2>&1 &
 }
 
 ensure_debugfs() {
@@ -142,7 +157,10 @@ ocv_to_soc() {
     fi
 }
 
-log "Starting MT6379 fuel gauge bypass daemon (v3.2 — native VBAT/IBAT/SOC + unlimited FlashCharge)..."
+log "Starting MT6379 fuel gauge bypass daemon (v3.3 — native VBAT/IBAT/SOC + FlashCharge + stale ADC guard)..."
+
+# Grant notification permission to bundled MT6379 Diag app
+pm grant com.egorf.mt6379diag android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
 
 ADC_DIR=""
 tries=0
@@ -182,11 +200,59 @@ FULL_CNT=0
 WATCHDOG_TRIP=0
 WATCHDOG_REASON="OK"
 OVP_CNT=0
+LAST_GOOD_ADC_TS=$(date +%s)
+LAST_POLL_SEQ=$(read_int "$KMOD_PARAMS/poll_seq" 0)
+ADC_STALE_FAULT=0
 TICK=0
 
 while true; do
+    NOW_TS=$(date +%s)
     VBUS=$(read_int "$ADC_DIR/in_voltage1_raw" 0)
     VBAT=$(read_int "$ADC_DIR/in_voltage4_raw" 0)
+    CUR_POLL_SEQ=$(read_int "$KMOD_PARAMS/poll_seq" -1)
+
+    # Check ADC freshness (both IIO VBAT validity and kernel poll_seq advancing)
+    ADC_FRESH=0
+    if [ ! -f "$SIM_STALE_FILE" ] && [ "$VBAT" -ge 2500 ] && [ "$VBAT" -le 4800 ]; then
+        if [ "$CUR_POLL_SEQ" -lt 0 ] || [ "$CUR_POLL_SEQ" != "$LAST_POLL_SEQ" ]; then
+            ADC_FRESH=1
+            LAST_GOOD_ADC_TS="$NOW_TS"
+            [ "$CUR_POLL_SEQ" -ge 0 ] && LAST_POLL_SEQ="$CUR_POLL_SEQ"
+            ADC_STALE_FAULT=0
+        fi
+    fi
+
+    if [ "$ADC_FRESH" -eq 0 ]; then
+        STALE_AGE=$((NOW_TS - LAST_GOOD_ADC_TS))
+        if [ "$STALE_AGE" -ge "$ADC_STALE_SEC" ] && [ "$ADC_STALE_FAULT" -eq 0 ]; then
+            log "ADC STALE (${STALE_AGE}s >= ${ADC_STALE_SEC}s): spamming VBAT reads for 5s to recover..."
+            RECOVERED=0
+            r=0
+            while [ "$r" -lt "$ADC_RETRY_COUNT" ]; do
+                if [ ! -f "$SIM_STALE_FILE" ]; then
+                    rv=$(read_int "$ADC_DIR/in_voltage4_raw" 0)
+                    cv=$(read_int /sys/class/power_supply/primary_chg/calibrate 0)
+                    ns=$(read_int "$KMOD_PARAMS/poll_seq" -1)
+                    if [ "$rv" -ge 2500 ] && [ "$rv" -le 4800 ] && [ "$cv" -ge 2500 ] && [ "$cv" -le 4800 ]; then
+                        if [ "$ns" -lt 0 ] || [ "$ns" != "$LAST_POLL_SEQ" ]; then
+                            VBAT="$rv"
+                            LAST_GOOD_ADC_TS=$(date +%s)
+                            [ "$ns" -ge 0 ] && LAST_POLL_SEQ="$ns"
+                            RECOVERED=1
+                            log "ADC RECOVERED during 5s spam retry (attempt $((r + 1)): vbat=${rv}mV cal=${cv}mV)"
+                            break
+                        fi
+                    fi
+                fi
+                r=$((r + 1))
+                sleep 0.25 2>/dev/null || sleep 1
+            done
+            if [ "$RECOVERED" -eq 0 ]; then
+                ADC_STALE_FAULT=1
+                log "ADC STALE PERSISTED after 5s spam retry -> cutting charging"
+            fi
+        fi
+    fi
     IBUS=$(read_int "$ADC_DIR/in_current5_raw" 0)
     IBAT_BUCK=$(read_int "$ADC_DIR/in_current6_raw" 0)
     ENGINE=$(read_int "$CMS_ENGINE" 0)
@@ -233,7 +299,9 @@ while true; do
     fi
 
     FAULT=""
-    if [ "$OVP_CNT" -ge 2 ] || [ "$SIM_V" -ge "$OVP_LIM" ]; then
+    if [ "$ADC_STALE_FAULT" -eq 1 ]; then
+        FAULT="ADC_STALE"
+    elif [ "$OVP_CNT" -ge 2 ] || [ "$SIM_V" -ge "$OVP_LIM" ]; then
         FAULT="OVP(${EFF_VBAT}mV)"
     elif [ "$EFF_IBAT" -ge "$OCP_CUTOFF_MA" ]; then
         FAULT="OCP(${EFF_IBAT}mA)"
@@ -248,12 +316,14 @@ while true; do
     if [ -n "$FAULT" ]; then
         if [ "$WATCHDOG_TRIP" -eq 0 ] || [ "$WATCHDOG_REASON" != "$FAULT" ]; then
             log "WATCHDOG TRIP [$FAULT]: cutting charging (CHG_DISABLE=1 CHG_SUSPEND=1 DCHG_DISABLE=1)"
+            notify_fault "$FAULT" "Charging stopped for safety (vbat=${EFF_VBAT}mV ibat=${EFF_IBAT}mA tbat=${EFF_TBAT} die=${DIE_C}C)"
         fi
         WATCHDOG_TRIP=1
         WATCHDOG_REASON="$FAULT"
         cut_charging
     elif [ "$WATCHDOG_TRIP" -eq 1 ]; then
-        if [ "$EFF_VBAT" -le "$OVP_RESUME_MV" ] && \
+        if [ "$ADC_STALE_FAULT" -eq 0 ] && \
+           [ "$EFF_VBAT" -le "$OVP_RESUME_MV" ] && \
            [ "$EFF_IBAT" -le "$OCP_RESUME_MA" ] && \
            [ "$EFF_TBAT" -ge "$RESUME_TBAT_LO" ] && [ "$EFF_TBAT" -le "$RESUME_TBAT_HI" ] && \
            [ "$DIE_C" -le "$RESUME_DIE_C" ]; then
@@ -261,6 +331,7 @@ while true; do
             WATCHDOG_REASON="OK"
             restore_native_charging
             log "WATCHDOG CLEARED: vbat=${EFF_VBAT}mV ibat=${EFF_IBAT}mA tbat=${EFF_TBAT} die=${DIE_C}C -> native charging restored"
+            notify_cleared "Fault cleared (vbat=${EFF_VBAT}mV tbat=${EFF_TBAT} die=${DIE_C}C). Charging resumed."
         else
             cut_charging
         fi

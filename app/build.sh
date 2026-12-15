@@ -21,7 +21,7 @@ fi
 
 # 1. Compile Java -> bytecode
 javac -source 8 -target 8 -bootclasspath "$ANDROID_JAR" \
-    -d "$BUILD/obj" "$DIR/src/com/egorf/mt6379diag/MainActivity.java"
+    -d "$BUILD/obj" "$DIR"/src/com/egorf/mt6379diag/*.java
 
 # 2. Bytecode -> classes.dex
 java -cp "$DX_JAR" com.android.dx.command.Main --dex \

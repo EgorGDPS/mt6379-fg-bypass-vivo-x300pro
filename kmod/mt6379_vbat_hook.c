@@ -174,6 +174,8 @@ static int ext_soc = -1;
 static int sim_vbat_mv = 0;
 static int sim_ibat_ma = 0;
 static int sim_tbat_deci = -9999;
+static int poll_seq = 0;
+static int poll_fail_cnt = 0;
 
 #define DEFINE_INT_PARAM(var) \
     static const char __param_str_##var[] = #var; \
@@ -193,6 +195,8 @@ DEFINE_INT_PARAM(ext_soc);
 DEFINE_INT_PARAM(sim_vbat_mv);
 DEFINE_INT_PARAM(sim_ibat_ma);
 DEFINE_INT_PARAM(sim_tbat_deci);
+DEFINE_INT_PARAM(poll_seq);
+DEFINE_INT_PARAM(poll_fail_cnt);
 
 static struct power_supply *g_primary_chg;
 static int g_calibrate_prop = -1;
@@ -212,11 +216,13 @@ static void read_pmic_vbat_once(void)
         return;
 
     val.intval = 0;
-    if (power_supply_get_property(g_primary_chg, g_calibrate_prop, &val) == 0) {
-        int mv = val.intval;
-        if (mv >= 2500 && mv <= 4800) {
-            __atomic_store_n(&g_cached_vbat_mv, mv, __ATOMIC_RELAXED);
-        }
+    if (power_supply_get_property(g_primary_chg, g_calibrate_prop, &val) == 0 &&
+        val.intval >= 2500 && val.intval <= 4800) {
+        __atomic_store_n(&g_cached_vbat_mv, val.intval, __ATOMIC_RELAXED);
+        __atomic_store_n(&poll_fail_cnt, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&poll_seq, __atomic_load_n(&poll_seq, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(&poll_fail_cnt, __atomic_load_n(&poll_fail_cnt, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
     }
 }
 
