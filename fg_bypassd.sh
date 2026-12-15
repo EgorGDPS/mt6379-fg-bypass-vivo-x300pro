@@ -159,8 +159,13 @@ ocv_to_soc() {
 
 log "Starting MT6379 fuel gauge bypass daemon (v3.3 — native VBAT/IBAT/SOC + FlashCharge + stale ADC guard)..."
 
-# Grant notification permission to bundled MT6379 Diag app
+# Auto-grant notifications and silent Magisk root (policy=2, notification=0) to bundled MT6379 Diag app
 pm grant com.egorf.mt6379diag android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+APP_UID=$(awk '$1 == "com.egorf.mt6379diag" {print $2; exit}' /data/system/packages.list 2>/dev/null)
+if [ -n "$APP_UID" ]; then
+    magisk --sqlite "REPLACE INTO policies (uid, policy, until, logging, notification) VALUES ($APP_UID, 2, 0, 1, 0);" >/dev/null 2>&1 || true
+    log "Auto-granted Magisk root to com.egorf.mt6379diag (uid=$APP_UID)"
+fi
 
 ADC_DIR=""
 tries=0
@@ -211,9 +216,14 @@ while true; do
     VBAT=$(read_int "$ADC_DIR/in_voltage4_raw" 0)
     CUR_POLL_SEQ=$(read_int "$KMOD_PARAMS/poll_seq" -1)
 
-    # Check ADC freshness (both IIO VBAT validity and kernel poll_seq advancing)
+    # Check ADC freshness (only armed while plugged in so Android deep sleep never false-trips)
     ADC_FRESH=0
-    if [ ! -f "$SIM_STALE_FILE" ] && [ "$VBAT" -ge 2500 ] && [ "$VBAT" -le 4800 ]; then
+    if [ "$VBUS" -lt 4300 ] && [ ! -f "$SIM_STALE_FILE" ]; then
+        ADC_FRESH=1
+        LAST_GOOD_ADC_TS="$NOW_TS"
+        [ "$CUR_POLL_SEQ" -ge 0 ] && LAST_POLL_SEQ="$CUR_POLL_SEQ"
+        ADC_STALE_FAULT=0
+    elif [ ! -f "$SIM_STALE_FILE" ] && [ "$VBAT" -ge 2500 ] && [ "$VBAT" -le 4800 ]; then
         if [ "$CUR_POLL_SEQ" -lt 0 ] || [ "$CUR_POLL_SEQ" != "$LAST_POLL_SEQ" ]; then
             ADC_FRESH=1
             LAST_GOOD_ADC_TS="$NOW_TS"
