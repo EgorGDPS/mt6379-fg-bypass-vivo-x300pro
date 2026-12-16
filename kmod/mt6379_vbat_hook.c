@@ -176,6 +176,7 @@ static int sim_ibat_ma = 0;
 static int sim_tbat_deci = -9999;
 static int poll_seq = 0;
 static int poll_fail_cnt = 0;
+static int ir_comp_mohm = 25; /* conservative BTB+trace IR comp for high-current FlashCharge (>3A) */
 
 #define DEFINE_INT_PARAM(var) \
     static const char __param_str_##var[] = #var; \
@@ -197,6 +198,7 @@ DEFINE_INT_PARAM(sim_ibat_ma);
 DEFINE_INT_PARAM(sim_tbat_deci);
 DEFINE_INT_PARAM(poll_seq);
 DEFINE_INT_PARAM(poll_fail_cnt);
+DEFINE_INT_PARAM(ir_comp_mohm);
 
 static struct power_supply *g_primary_chg;
 static int g_calibrate_prop = -1;
@@ -242,8 +244,21 @@ static void poll_vbat_work(struct work_struct *work)
 static int kp_volt_pre(struct kprobe *p, struct pt_regs *regs)
 {
     int sim = __atomic_load_n(&sim_vbat_mv, __ATOMIC_RELAXED);
-    int mv = (sim > 0) ? sim : __atomic_load_n(&g_cached_vbat_mv, __ATOMIC_RELAXED);
+    int mv;
     (void)p;
+    if (sim > 0) {
+        mv = sim;
+    } else {
+        int ibat = __atomic_load_n(&ext_ibat_ma, __ATOMIC_RELAXED);
+        int mohm = __atomic_load_n(&ir_comp_mohm, __ATOMIC_RELAXED);
+        mv = __atomic_load_n(&g_cached_vbat_mv, __ATOMIC_RELAXED);
+        if (ibat > 3000 && mohm > 0 && mohm <= 60) {
+            int comp = (ibat * mohm) / 1000;
+            if (comp > 300)
+                comp = 300;
+            mv -= comp;
+        }
+    }
     if (mv >= 2000 && mv <= 6000)
         regs->regs[8] = (u64)(u32)mv;
     return 0;

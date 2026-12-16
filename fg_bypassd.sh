@@ -20,8 +20,9 @@ CMS_IBUS="/sys/class/cms_class/ibus"
 CMS_ENGINE="/sys/class/cms_class/engine"
 
 # Secondary safety watchdog thresholds (native vfcs-cms + MT6379/SC8550V HW limits also active)
-OVP_CUTOFF_BUCK=4530  # Buck mode OVP (4.52 V BB20 ceiling + 10 mV ADC margin)
-OVP_CUTOFF_FCHG=4580  # 2:1 FlashCharge FFC OVP (allows high-current path IR drop)
+OVP_CUTOFF_BUCK=4555  # Buck/FFC mode OVP (10 mV above stock Vivo FFC vfloat=4545 mV)
+OVP_CUTOFF_FCHG=4650  # 2:1 FlashCharge hard motherboard-pin OVP (allows BTB/trace IR drop at 10-15A)
+OVP_CUTOFF_OCV=4530   # IR-compensated true cell voltage OVP ceiling during FlashCharge
 OVP_RESUME_MV=4450
 OCP_CUTOFF_MA=18000   # 18.0 A total cell charging current cutoff (above 15.6 A stock FCHG max)
 OCP_RESUME_MA=12000
@@ -38,7 +39,11 @@ USER_IBAT_WARM=4000   # mA when warm
 ADC_STALE_SEC=15      # If no valid/fresh VBAT read for >=15s -> spam 5s -> cut charging
 ADC_RETRY_COUNT=20    # 20 x 0.25s = 5s spam retry
 SIM_STALE_FILE="/data/adb/mt6379_sim_stale"
-R_INT_MOHM=75
+Q_STATE_FILE="/data/adb/mt6379_q_uah"
+BL_FILE="/sys/class/leds/lcd-backlight/brightness"
+BL_MAX_FILE="/sys/class/leds/lcd-backlight/max_brightness"
+FCC_UAH=6510000       # 6510 mAh BB20 typical capacity in uAh
+R_INT_MOHM=45         # Measured ~45 mOhm path+cell resistance at 9A FlashCharge
 
 log() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') [fg_bypass] $*"
@@ -157,7 +162,7 @@ ocv_to_soc() {
     fi
 }
 
-log "Starting MT6379 fuel gauge bypass daemon (v3.3 — native VBAT/IBAT/SOC + FlashCharge + stale ADC guard)..."
+log "Starting MT6379 fuel gauge bypass daemon (v3.4 — hybrid coulomb counter + discharge current model + FlashCharge + stale ADC guard)..."
 
 # Auto-grant notifications and silent Magisk root (policy=2, notification=0) to bundled MT6379 Diag app
 pm grant com.egorf.mt6379diag android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
@@ -188,6 +193,7 @@ TEMP8_OFFSET=$(read_int "$ADC_DIR/in_temp8_offset" -64)
 log "Using ADC=$ADC_DIR (temp8_offset=$TEMP8_OFFSET)"
 
 ensure_kmod
+[ -w "$KMOD_PARAMS/ir_comp_mohm" ] && echo 38 > "$KMOD_PARAMS/ir_comp_mohm" 2>/dev/null
 restore_native_charging
 
 # Ensure native vfcs-cms is enabled
@@ -201,6 +207,12 @@ fi
 SMOOTH_SOC=-1
 RAW_SOC=0
 VOCV=0
+Q_UAH=-1
+BL_MAX=$(read_int "$BL_MAX_FILE" 15415)
+[ "$BL_MAX" -le 0 ] && BL_MAX=15415
+PREV_TS=$(date +%s)
+PREV_CPU_TOT=0
+PREV_CPU_IDLE=0
 FULL_CNT=0
 WATCHDOG_TRIP=0
 WATCHDOG_REASON="OK"
@@ -209,6 +221,20 @@ LAST_GOOD_ADC_TS=$(date +%s)
 LAST_POLL_SEQ=$(read_int "$KMOD_PARAMS/poll_seq" 0)
 ADC_STALE_FAULT=0
 TICK=0
+
+read_cpu_stat() {
+    awk '/^cpu / {
+        tot = $2 + $3 + $4 + $5 + $6 + $7 + $8;
+        idle = $5 + $6;
+        print tot, idle;
+        exit
+    }' /proc/stat 2>/dev/null
+}
+
+# Seed initial CPU counters
+set -- $(read_cpu_stat)
+PREV_CPU_TOT=${1:-0}
+PREV_CPU_IDLE=${2:-0}
 
 while true; do
     NOW_TS=$(date +%s)
@@ -266,15 +292,62 @@ while true; do
     IBUS=$(read_int "$ADC_DIR/in_current5_raw" 0)
     IBAT_BUCK=$(read_int "$ADC_DIR/in_current6_raw" 0)
     ENGINE=$(read_int "$CMS_ENGINE" 0)
-    if [ "$ENGINE" -ge 2 ] && [ "$IBUS" -lt 200 ]; then
+    FCHG_ACTIVE=0
+    if { [ "$ENGINE" -ge 2 ] || [ "$VBUS" -ge 6500 ]; } && [ "$IBUS" -lt 200 ]; then
         # Direct 2:1 charge-pump mode (MT6379 buck bypassed): estimate cell current from hardware IBUS (~1.95x)
         HW_IBUS=$(read_int "$CMS_IBUS" 0)
         [ "$HW_IBUS" -lt 0 ] && HW_IBUS=0
-        IBAT_CP=$((HW_IBUS * 195 / 100))
+        if [ "$HW_IBUS" -ge 100 ] || [ "$ENGINE" -ge 2 ]; then
+            FCHG_ACTIVE=1
+            IBAT_CP=$((HW_IBUS * 195 / 100))
+        else
+            IBAT_CP=0
+        fi
     else
         IBAT_CP=0
     fi
     TOTAL_IBAT=$((IBAT_BUCK + IBAT_CP))
+
+    # Measure elapsed wall-clock time & CPU utilization for discharge current estimation
+    DT=$((NOW_TS - PREV_TS))
+    [ "$DT" -lt 1 ] && DT=1
+    [ "$DT" -gt 86400 ] && DT=86400
+    PREV_TS="$NOW_TS"
+
+    set -- $(read_cpu_stat)
+    CUR_CPU_TOT=${1:-0}
+    CUR_CPU_IDLE=${2:-0}
+    D_TOT=$((CUR_CPU_TOT - PREV_CPU_TOT))
+    D_IDLE=$((CUR_CPU_IDLE - PREV_CPU_IDLE))
+    PREV_CPU_TOT="$CUR_CPU_TOT"
+    PREV_CPU_IDLE="$CUR_CPU_IDLE"
+    if [ "$D_TOT" -gt 0 ]; then
+        CPU_BUSY_PCT=$(( (D_TOT - D_IDLE) * 100 / D_TOT ))
+        [ "$CPU_BUSY_PCT" -lt 0 ] && CPU_BUSY_PCT=0
+        [ "$CPU_BUSY_PCT" -gt 100 ] && CPU_BUSY_PCT=100
+    else
+        CPU_BUSY_PCT=5
+    fi
+
+    # Estimate live discharge current when discharging (no hardware discharge shunt on PD2502)
+    BL_CUR=$(read_int "$BL_FILE" 0)
+    if [ "$VBUS" -lt 4300 ] || [ "$WATCHDOG_TRIP" -eq 1 ]; then
+        if [ "$BL_CUR" -gt 0 ]; then
+            BL_MA=$((120 + (BL_CUR * 420) / BL_MAX))
+            BASE_MA=140
+        else
+            BL_MA=0
+            BASE_MA=60
+        fi
+        CPU_MA=$((CPU_BUSY_PCT * 12))
+        EST_DISCH_MA=$((BASE_MA + BL_MA + CPU_MA))
+        [ "$EST_DISCH_MA" -lt 30 ] && EST_DISCH_MA=30
+        [ "$EST_DISCH_MA" -gt 2500 ] && EST_DISCH_MA=2500
+        REPORT_IBAT=$((0 - EST_DISCH_MA))
+    else
+        EST_DISCH_MA=0
+        REPORT_IBAT="$TOTAL_IBAT"
+    fi
 
     DIE_RAW=$(read_int "$ADC_DIR/in_temp8_raw" 90)
     DIE_C=$((DIE_RAW + TEMP8_OFFSET))
@@ -293,16 +366,20 @@ while true; do
     EFF_TBAT="$TBAT"
     [ "$SIM_T" -ne -9999 ] && EFF_TBAT="$SIM_T"
 
-    # Feed live total IBAT into kernel kprobe (positive = charging)
+    # Feed live signed IBAT into kernel kprobe (positive = charging, negative = discharging)
     if [ -w "$KMOD_PARAMS/ext_ibat_ma" ]; then
-        echo "$TOTAL_IBAT" > "$KMOD_PARAMS/ext_ibat_ma" 2>/dev/null
+        echo "$REPORT_IBAT" > "$KMOD_PARAMS/ext_ibat_ma" 2>/dev/null
     fi
 
     # Secondary safety watchdog: OVP (2-sample debounce), OCP, OTP
     OVP_LIM="$OVP_CUTOFF_BUCK"
-    [ "$ENGINE" -ge 2 ] && OVP_LIM="$OVP_CUTOFF_FCHG"
+    [ "$FCHG_ACTIVE" -eq 1 ] && OVP_LIM="$OVP_CUTOFF_FCHG"
+    EST_CELL_MV="$EFF_VBAT"
+    if [ "$FCHG_ACTIVE" -eq 1 ] && [ "$TOTAL_IBAT" -gt 3000 ]; then
+        EST_CELL_MV=$((EFF_VBAT - (TOTAL_IBAT * 38) / 1000))
+    fi
 
-    if [ "$EFF_VBAT" -ge "$OVP_LIM" ]; then
+    if [ "$EFF_VBAT" -ge "$OVP_LIM" ] || { [ "$FCHG_ACTIVE" -eq 1 ] && [ "$EST_CELL_MV" -ge "$OVP_CUTOFF_OCV" ]; }; then
         OVP_CNT=$((OVP_CNT + 1))
     else
         OVP_CNT=0
@@ -356,35 +433,75 @@ while true; do
         fi
     fi
 
-    # OCV -> SOC for fg_common/fake_soc AND kernel ex_fg_soc
+    # Hybrid Coulomb Counter + OCV-anchored SOC for fg_common/fake_soc AND kernel ex_fg_soc
     if [ "$VBAT" -ge 2500 ] && [ "$VBAT" -le 4800 ]; then
-        if [ "$VBUS" -ge 4300 ] && [ "$TOTAL_IBAT" -gt 0 ]; then
-            VOCV=$((VBAT - (TOTAL_IBAT * R_INT_MOHM) / 1000))
-        elif [ "$VBUS" -lt 4200 ]; then
-            VOCV=$((VBAT + 40))
-        else
-            VOCV="$VBAT"
-        fi
-
+        # IR-compensated OCV (positive REPORT_IBAT subtracts IR rise; negative adds IR sag)
+        VOCV=$((VBAT - (REPORT_IBAT * R_INT_MOHM) / 1000))
         RAW_SOC=$(ocv_to_soc "$VOCV")
+        OCV_UAH=$((RAW_SOC * (FCC_UAH / 100)))
 
         if [ "$VBUS" -ge 4300 ] && [ "$VBAT" -ge 4470 ] && [ "$TOTAL_IBAT" -lt 200 ]; then
             FULL_CNT=$((FULL_CNT + 1))
-            [ "$FULL_CNT" -ge 6 ] && RAW_SOC=100
+            [ "$FULL_CNT" -ge 6 ] && RAW_SOC=100 && OCV_UAH="$FCC_UAH"
         else
             FULL_CNT=0
         fi
 
-        if [ "$SMOOTH_SOC" -lt 0 ]; then
-            SMOOTH_SOC="$RAW_SOC"
+        # Initialize Q_UAH from persisted state (if within +-15% of OCV) or OCV
+        if [ "$Q_UAH" -lt 0 ]; then
+            SAVED_Q=$(read_int "$Q_STATE_FILE" -1)
+            if [ "$SAVED_Q" -ge 0 ] && [ "$SAVED_Q" -le "$FCC_UAH" ]; then
+                SAVED_SOC=$(( (SAVED_Q + 32550) / 65100 ))
+                Q_DIFF=$((SAVED_SOC - RAW_SOC))
+                if [ "$Q_DIFF" -ge -15 ] && [ "$Q_DIFF" -le 15 ]; then
+                    Q_UAH="$SAVED_Q"
+                else
+                    Q_UAH="$OCV_UAH"
+                fi
+            else
+                Q_UAH="$OCV_UAH"
+            fi
+            SMOOTH_SOC=$(( (Q_UAH + 32550) / 65100 ))
         else
-            DIFF=$((RAW_SOC - SMOOTH_SOC))
-            if [ "$DIFF" -gt 2 ]; then
-                SMOOTH_SOC=$((SMOOTH_SOC + 1))
-            elif [ "$DIFF" -lt -2 ]; then
-                SMOOTH_SOC=$((SMOOTH_SOC - 1))
-            elif [ "$RAW_SOC" -eq 100 ] && [ "$FULL_CNT" -ge 6 ]; then
+            # Integrate coulomb count over real elapsed DT
+            if [ "$REPORT_IBAT" -lt 0 ] && [ "$DT" -gt 25 ]; then
+                # Phone was in deep sleep for (DT - 10)s (~28 mA sleep drain)
+                SLEEP_UAH=$(( -28 * (DT - 10) * 1000 / 3600 ))
+                AWAKE_UAH=$(( REPORT_IBAT * 10 * 1000 / 3600 ))
+                DELTA_UAH=$((SLEEP_UAH + AWAKE_UAH))
+            else
+                DELTA_UAH=$(( REPORT_IBAT * DT * 1000 / 3600 ))
+            fi
+            Q_UAH=$((Q_UAH + DELTA_UAH))
+
+            # OCV complementary correction: skip fast pull during high-current FlashCharge
+            ERR_UAH=$((OCV_UAH - Q_UAH))
+            CC_SOC_NOW=$(( (Q_UAH + 32550) / 65100 ))
+            SOC_ERR=$((RAW_SOC - CC_SOC_NOW))
+            if [ "$FCHG_ACTIVE" -eq 1 ] || [ "$TOTAL_IBAT" -gt 2000 ]; then
+                # High-current FlashCharge: trust hardware coulomb integration, no OCV jump
+                :
+            elif [ "$RAW_SOC" -le 20 ] || [ "$RAW_SOC" -ge 85 ]; then
+                Q_UAH=$((Q_UAH + ERR_UAH / 10))
+            elif [ "$SOC_ERR" -ge 5 ] || [ "$SOC_ERR" -le -5 ]; then
+                Q_UAH=$((Q_UAH + ERR_UAH / 50))
+            fi
+
+            [ "$Q_UAH" -lt 0 ] && Q_UAH=0
+            [ "$Q_UAH" -gt "$FCC_UAH" ] && Q_UAH="$FCC_UAH"
+
+            CC_SOC=$(( (Q_UAH + 32550) / 65100 ))
+            if [ "$RAW_SOC" -eq 100 ] && [ "$FULL_CNT" -ge 6 ]; then
                 SMOOTH_SOC=100
+                Q_UAH="$FCC_UAH"
+            elif [ "$VBUS" -lt 4300 ]; then
+                # Discharging: monotonic downward (never bounce up on load drop)
+                [ "$CC_SOC" -lt "$SMOOTH_SOC" ] && SMOOTH_SOC=$((SMOOTH_SOC - 1))
+            elif [ "$TOTAL_IBAT" -gt 100 ]; then
+                # Charging: monotonic upward
+                [ "$CC_SOC" -gt "$SMOOTH_SOC" ] && SMOOTH_SOC=$((SMOOTH_SOC + 1))
+            else
+                SMOOTH_SOC="$CC_SOC"
             fi
         fi
 
@@ -396,12 +513,15 @@ while true; do
 
         echo "$SMOOTH_SOC" > "$FAKE_SOC" 2>/dev/null
         [ -w "$KMOD_PARAMS/ext_soc" ] && echo "$SMOOTH_SOC" > "$KMOD_PARAMS/ext_soc" 2>/dev/null
+        if [ $((TICK % 6)) -eq 0 ]; then
+            echo "$Q_UAH" > "$Q_STATE_FILE" 2>/dev/null
+        fi
     fi
 
     TICK=$((TICK + 1))
     if [ "$TICK" -eq 1 ] || [ $((TICK % 20)) -eq 0 ]; then
         BAT_UV=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)
-        log "state=$WATCHDOG_REASON eng=$ENGINE vbus=${VBUS}mV vbat=${VBAT}mV bat_psy=${BAT_UV}uV ibus=${IBUS}mA ibat=${IBAT_BUCK}+${IBAT_CP}mA tbat=${TBAT} die=${DIE_C}C soc=${SMOOTH_SOC}%"
+        log "state=$WATCHDOG_REASON eng=$ENGINE vbus=${VBUS}mV vbat=${VBAT}mV vocv=${VOCV}mV bat_psy=${BAT_UV}uV ibus=${IBUS}mA ibat=${REPORT_IBAT}mA(chg=${IBAT_BUCK}+${IBAT_CP} disch=${EST_DISCH_MA} bl=${BL_CUR} cpu=${CPU_BUSY_PCT}%) tbat=${TBAT} die=${DIE_C}C q=$((Q_UAH / 1000))mAh soc=${SMOOTH_SOC}%(ocv=${RAW_SOC}%)"
     fi
 
     if [ "$VBUS" -ge 4300 ] || [ "$WATCHDOG_TRIP" -eq 1 ]; then
