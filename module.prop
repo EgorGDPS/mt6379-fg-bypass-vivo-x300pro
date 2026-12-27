@@ -1,6 +1,6 @@
 id=mt6379_fg_bypass
 name=MT6379 PMIC Fuel Gauge Bypass (vivo X300 Pro)
-version=v3.4
-versionCode=340
+version=v3.5
+versionCode=350
 author=egorf
-description=Kernel kprobe (mt6379_vbat_hook.ko) + hybrid coulomb counter/discharge current model + stock-matched FlashCharge OVP/IR comp + stale-ADC guard + MT6379 Diag app.
+description=Kernel kprobe (mt6379_vbat_hook.ko) + hybrid coulomb counter + FlashCharge OVP/IR comp + stale-ADC guard + emergency low-battery 1% charge hold with silent-bypass alarm beeps + MT6379 Diag app.

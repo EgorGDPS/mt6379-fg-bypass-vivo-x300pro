@@ -6,6 +6,8 @@ import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.media.AudioManager;
+import android.media.ToneGenerator;
 import android.os.Build;
 
 import java.lang.reflect.Constructor;
@@ -46,6 +48,50 @@ public class FaultReceiver extends BroadcastReceiver {
         if (notif != null) {
             nm.notify(NOTIF_ID, notif);
         }
+
+        if (!cleared) {
+            playAlarmBeep(context);
+        }
+    }
+
+    private void playAlarmBeep(final Context ctx) {
+        final PendingResult pr = goAsync();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+                int origVol = -1;
+                boolean bumped = false;
+                ToneGenerator tg = null;
+                try {
+                    if (am != null) {
+                        int maxVol = am.getStreamMaxVolume(AudioManager.STREAM_ALARM);
+                        origVol = am.getStreamVolume(AudioManager.STREAM_ALARM);
+                        int minAudible = Math.max(1, maxVol / 3);
+                        if (origVol < minAudible) {
+                            try {
+                                am.setStreamVolume(AudioManager.STREAM_ALARM, minAudible, 0);
+                                bumped = true;
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                    tg = new ToneGenerator(AudioManager.STREAM_ALARM, 85);
+                    for (int i = 0; i < 3; i++) {
+                        tg.startTone(ToneGenerator.TONE_SUP_ERROR, 260);
+                        Thread.sleep(360);
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (tg != null) {
+                        try { tg.release(); } catch (Throwable ignored) {}
+                    }
+                    if (bumped && am != null && origVol >= 0) {
+                        try { am.setStreamVolume(AudioManager.STREAM_ALARM, origVol, 0); } catch (Throwable ignored) {}
+                    }
+                    try { pr.finish(); } catch (Throwable ignored) {}
+                }
+            }
+        }).start();
     }
 
     private Notification buildNotification(Context ctx, NotificationManager nm,

@@ -162,7 +162,7 @@ ocv_to_soc() {
     fi
 }
 
-log "Starting MT6379 fuel gauge bypass daemon (v3.4 — hybrid coulomb counter + discharge current model + FlashCharge + stale ADC guard)..."
+log "Starting MT6379 fuel gauge bypass daemon (v3.5 — hybrid coulomb counter + FlashCharge + stale ADC guard + emergency low-battery 1% charge hold)..."
 
 # Auto-grant notifications and silent Magisk root (policy=2, notification=0) to bundled MT6379 Diag app
 pm grant com.egorf.mt6379diag android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
@@ -220,6 +220,8 @@ OVP_CNT=0
 LAST_GOOD_ADC_TS=$(date +%s)
 LAST_POLL_SEQ=$(read_int "$KMOD_PARAMS/poll_seq" 0)
 ADC_STALE_FAULT=0
+LOW_VBAT_HOLD=0
+LOW_VBAT_ALERT_TS=0
 TICK=0
 
 read_cpu_stat() {
@@ -505,10 +507,36 @@ while true; do
             fi
         fi
 
-        if [ "$SMOOTH_SOC" -lt 1 ] && [ "$VOCV" -ge 3350 ]; then
-            SMOOTH_SOC=1
-        elif [ "$SMOOTH_SOC" -gt 100 ]; then
-            SMOOTH_SOC=100
+        if [ "$VOCV" -lt 3350 ] && { [ "$SMOOTH_SOC" -lt 1 ] || [ "$LOW_VBAT_HOLD" -eq 1 ]; }; then
+            if [ "$VBUS" -ge 4300 ]; then
+                # Charger plugged in while cell is below 0% (<3350mV): hold at 1% to prevent
+                # Android 0% shutdown loop, and continuously spam high-priority alerts every 10s.
+                SMOOTH_SOC=1
+                if [ "$LOW_VBAT_HOLD" -eq 0 ] || [ $((NOW_TS - LOW_VBAT_ALERT_TS)) -ge 10 ]; then
+                    LOW_VBAT_HOLD=1
+                    LOW_VBAT_ALERT_TS="$NOW_TS"
+                    log "WARNING: EMERGENCY LOW BATTERY hold active (true soc=0%, reporting 1% while charging: vbat=${VBAT}mV vocv=${VOCV}mV vbus=${VBUS}mV ibat=${REPORT_IBAT}mA)"
+                    if [ "$WATCHDOG_TRIP" -eq 0 ]; then
+                        notify_fault "EMERGENCY LOW BATTERY" "EMERGENCY LOW BATTERY (below 0%: vbat=${VBAT}mV vocv=${VOCV}mV ibat=${REPORT_IBAT}mA)! Please plug into a fast wall charger — reporting 1% only so charging can recover!"
+                        (cmd vibrator_manager synced oneshot 500 >/dev/null 2>&1 || true) &
+                    fi
+                fi
+            else
+                # Unplugged while still below 3350mV: release hold and allow safe 0% shutdown
+                LOW_VBAT_HOLD=0
+                SMOOTH_SOC=0
+            fi
+        else
+            if [ "$SMOOTH_SOC" -lt 1 ] && [ "$VOCV" -ge 3350 ]; then
+                SMOOTH_SOC=1
+            elif [ "$SMOOTH_SOC" -gt 100 ]; then
+                SMOOTH_SOC=100
+            fi
+            if [ "$LOW_VBAT_HOLD" -eq 1 ] && [ "$VOCV" -ge 3350 ]; then
+                LOW_VBAT_HOLD=0
+                log "LOW_VBAT_HOLD cleared: vbat=${VBAT}mV vocv=${VOCV}mV soc=${SMOOTH_SOC}%"
+                [ "$WATCHDOG_TRIP" -eq 0 ] && notify_cleared "Battery recovered above 0% floor (vbat=${VBAT}mV vocv=${VOCV}mV soc=${SMOOTH_SOC}%)."
+            fi
         fi
 
         echo "$SMOOTH_SOC" > "$FAKE_SOC" 2>/dev/null
