@@ -122,6 +122,41 @@ sync_cycle_sysfs() {
     [ -w /sys/class/fuelsummary/fixed_cycle ] && echo "$fcyc" > /sys/class/fuelsummary/fixed_cycle 2>/dev/null
 }
 
+apply_emergency_throttle() {
+    if [ "$THROTTLE_ACTIVE" -eq 0 ]; then
+        THROTTLE_ACTIVE=1
+        PREV_LOW_POWER=$(settings get global low_power 2>/dev/null)
+        [ "$PREV_LOW_POWER" != "1" ] && settings put global low_power 1 >/dev/null 2>&1 &
+        log "WARNING: Emergency limp-mode throttle ENABLED (CPU 300-500MHz, screen dimmed, battery saver ON)"
+    fi
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do
+        [ -w "$p/scaling_max_freq" ] || continue
+        case "$p" in
+            */policy0) echo 500000 > "$p/scaling_max_freq" 2>/dev/null ;;
+            *)         echo 300000 > "$p/scaling_max_freq" 2>/dev/null ;;
+        esac
+    done
+    # Clamp screen backlight to low dim level (~5%) while screen is on
+    bl_now=$(read_int "$BL_FILE" 0)
+    if [ "$bl_now" -gt 1200 ] && [ -w "$BL_FILE" ]; then
+        echo 800 > "$BL_FILE" 2>/dev/null
+    fi
+}
+
+release_emergency_throttle() {
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do
+        [ -w "$p/scaling_max_freq" ] && [ -r "$p/cpuinfo_max_freq" ] || continue
+        cat "$p/cpuinfo_max_freq" > "$p/scaling_max_freq" 2>/dev/null
+    done
+    if [ "$THROTTLE_ACTIVE" -eq 1 ]; then
+        THROTTLE_ACTIVE=0
+        if [ "$PREV_LOW_POWER" != "1" ]; then
+            settings put global low_power 0 >/dev/null 2>&1 &
+        fi
+        log "Emergency limp-mode throttle RELEASED (full CPU/screen performance restored)"
+    fi
+}
+
 vote_force() {
     name="$1"
     val="$2"
@@ -185,7 +220,7 @@ ocv_to_soc() {
     fi
 }
 
-log "Starting MT6379 fuel gauge bypass daemon (v3.7 — hybrid coulomb counter + FlashCharge + stale ADC guard + unconditional >=3.0V 1% emergency hold + battery health/cycle tracking)..."
+log "Starting MT6379 fuel gauge bypass daemon (v3.8 — hybrid coulomb counter + FlashCharge + stale ADC guard + >=3.0V 1% emergency limp-mode hold + battery health/cycle tracking)..."
 
 # Auto-grant notifications (backgrounded until boot_completed so startup is never delayed)
 # and silent Magisk root (policy=2, notification=0) to bundled MT6379 Diag app
@@ -254,7 +289,11 @@ ADC_STALE_FAULT=0
 LOW_VBAT_HOLD=0
 LOW_VBAT_ALERT_TS=0
 CRIT_UV_CNT=0
+THROTTLE_ACTIVE=0
+PREV_LOW_POWER="0"
 TICK=0
+# Ensure CPU frequencies are never left clamped from a prior crash/restart
+release_emergency_throttle
 
 # Persistent battery cycle tracking + optional cycles.txt seed override
 SEED_CYCLES=$(read_cycle_cfg)
@@ -575,15 +614,16 @@ while true; do
         if [ "$VOCV" -lt 3350 ] && { [ "$SMOOTH_SOC" -lt 1 ] || [ "$LOW_VBAT_HOLD" -eq 1 ]; }; then
             if [ "$VBAT" -ge 3000 ] || [ "$VBUS" -ge 4300 ]; then
                 # Above 3.0V (plugged or unplugged) OR plugged in below 3.0V:
-                # Hold at 1% to prevent Android 0% shutdown loop, and spam emergency alerts every 10s.
+                # Hold at 1%, enforce severe limp-mode throttle, and spam emergency alerts every 10s.
                 CRIT_UV_CNT=0
                 SMOOTH_SOC=1
+                apply_emergency_throttle
                 if [ "$LOW_VBAT_HOLD" -eq 0 ] || [ $((NOW_TS - LOW_VBAT_ALERT_TS)) -ge 10 ]; then
                     LOW_VBAT_HOLD=1
                     LOW_VBAT_ALERT_TS="$NOW_TS"
-                    log "WARNING: EMERGENCY LOW BATTERY hold active (true soc=0%, reporting 1%: vbat=${VBAT}mV vocv=${VOCV}mV vbus=${VBUS}mV ibat=${REPORT_IBAT}mA)"
+                    log "WARNING: EMERGENCY LOW BATTERY hold active (true soc=0%, reporting 1% + limp-mode throttle: vbat=${VBAT}mV vocv=${VOCV}mV vbus=${VBUS}mV ibat=${REPORT_IBAT}mA)"
                     if [ "$WATCHDOG_TRIP" -eq 0 ]; then
-                        notify_fault "EMERGENCY LOW BATTERY" "EMERGENCY LOW BATTERY (below 0%: vbat=${VBAT}mV vocv=${VOCV}mV ibat=${REPORT_IBAT}mA)! Please plug into a fast wall charger — reporting 1% only so charging can recover!"
+                        notify_fault "EMERGENCY LOW BATTERY" "EMERGENCY LOW BATTERY (below 0%: vbat=${VBAT}mV vocv=${VOCV}mV ibat=${REPORT_IBAT}mA)! Performance severely limited — please plug into a fast wall charger!"
                         (cmd vibrator_manager synced oneshot 500 >/dev/null 2>&1 || true) &
                     fi
                 fi
@@ -593,9 +633,11 @@ while true; do
                 if [ "$CRIT_UV_CNT" -ge 3 ]; then
                     LOW_VBAT_HOLD=0
                     SMOOTH_SOC=0
+                    release_emergency_throttle
                     log "CRITICAL UNDERVOLTAGE (<3.0V unplugged x${CRIT_UV_CNT}): releasing 1% hold -> 0% shutdown (vbat=${VBAT}mV vocv=${VOCV}mV vbus=${VBUS}mV)"
                 else
                     SMOOTH_SOC=1
+                    apply_emergency_throttle
                 fi
             fi
         else
@@ -607,8 +649,9 @@ while true; do
             fi
             if [ "$LOW_VBAT_HOLD" -eq 1 ] && [ "$VOCV" -ge 3350 ]; then
                 LOW_VBAT_HOLD=0
+                release_emergency_throttle
                 log "LOW_VBAT_HOLD cleared: vbat=${VBAT}mV vocv=${VOCV}mV soc=${SMOOTH_SOC}%"
-                [ "$WATCHDOG_TRIP" -eq 0 ] && notify_cleared "Battery recovered above 0% floor (vbat=${VBAT}mV vocv=${VOCV}mV soc=${SMOOTH_SOC}%)."
+                [ "$WATCHDOG_TRIP" -eq 0 ] && notify_cleared "Battery recovered above 0% floor (vbat=${VBAT}mV vocv=${VOCV}mV soc=${SMOOTH_SOC}%). Performance restored."
             fi
         fi
 
@@ -627,7 +670,7 @@ while true; do
         log "state=$WATCHDOG_REASON eng=$ENGINE vbus=${VBUS}mV vbat=${VBAT}mV vocv=${VOCV}mV bat_psy=${BAT_UV}uV ibus=${IBUS}mA ibat=${REPORT_IBAT}mA(chg=${IBAT_BUCK}+${IBAT_CP} disch=${EST_DISCH_MA} bl=${BL_CUR} cpu=${CPU_BUSY_PCT}%) tbat=${TBAT} die=${DIE_C}C q=$((Q_UAH / 1000))mAh soc=${SMOOTH_SOC}%(ocv=${RAW_SOC}%) cyc=${CYCLE_CNT}"
     fi
 
-    if [ "$VBUS" -ge 4300 ] || [ "$WATCHDOG_TRIP" -eq 1 ]; then
+    if [ "$VBUS" -ge 4300 ] || [ "$WATCHDOG_TRIP" -eq 1 ] || [ "$LOW_VBAT_HOLD" -eq 1 ]; then
         sleep 2
     else
         sleep 10

@@ -1,5 +1,5 @@
 #!/system/bin/sh
-ui_print "- Installing MT6379 PMIC Fuel Gauge Bypass v3.7..."
+ui_print "- Installing MT6379 PMIC Fuel Gauge Bypass v3.8..."
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/fg_bypassd.sh" 0 0 0755
 set_perm "$MODPATH/mt6379_vbat_hook.ko" 0 0 0644
