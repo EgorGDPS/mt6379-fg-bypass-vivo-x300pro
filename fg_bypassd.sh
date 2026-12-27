@@ -185,10 +185,18 @@ ocv_to_soc() {
     fi
 }
 
-log "Starting MT6379 fuel gauge bypass daemon (v3.6 — hybrid coulomb counter + FlashCharge + stale ADC guard + emergency low-battery 1% charge hold + battery health/cycle tracking)..."
+log "Starting MT6379 fuel gauge bypass daemon (v3.7 — hybrid coulomb counter + FlashCharge + stale ADC guard + unconditional >=3.0V 1% emergency hold + battery health/cycle tracking)..."
 
-# Auto-grant notifications and silent Magisk root (policy=2, notification=0) to bundled MT6379 Diag app
-pm grant com.egorf.mt6379diag android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+# Auto-grant notifications (backgrounded until boot_completed so startup is never delayed)
+# and silent Magisk root (policy=2, notification=0) to bundled MT6379 Diag app
+(
+    tries=0
+    while [ "$(getprop sys.boot_completed)" != "1" ] && [ "$tries" -lt 60 ]; do
+        sleep 2
+        tries=$((tries + 1))
+    done
+    pm grant com.egorf.mt6379diag android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+) &
 APP_UID=$(awk '$1 == "com.egorf.mt6379diag" {print $2; exit}' /data/system/packages.list 2>/dev/null)
 if [ -n "$APP_UID" ]; then
     magisk --sqlite "REPLACE INTO policies (uid, policy, until, logging, notification) VALUES ($APP_UID, 2, 0, 1, 0);" >/dev/null 2>&1 || true
@@ -245,6 +253,7 @@ LAST_POLL_SEQ=$(read_int "$KMOD_PARAMS/poll_seq" 0)
 ADC_STALE_FAULT=0
 LOW_VBAT_HOLD=0
 LOW_VBAT_ALERT_TS=0
+CRIT_UV_CNT=0
 TICK=0
 
 # Persistent battery cycle tracking + optional cycles.txt seed override
@@ -564,25 +573,33 @@ while true; do
         fi
 
         if [ "$VOCV" -lt 3350 ] && { [ "$SMOOTH_SOC" -lt 1 ] || [ "$LOW_VBAT_HOLD" -eq 1 ]; }; then
-            if [ "$VBUS" -ge 4300 ]; then
-                # Charger plugged in while cell is below 0% (<3350mV): hold at 1% to prevent
-                # Android 0% shutdown loop, and continuously spam high-priority alerts every 10s.
+            if [ "$VBAT" -ge 3000 ] || [ "$VBUS" -ge 4300 ]; then
+                # Above 3.0V (plugged or unplugged) OR plugged in below 3.0V:
+                # Hold at 1% to prevent Android 0% shutdown loop, and spam emergency alerts every 10s.
+                CRIT_UV_CNT=0
                 SMOOTH_SOC=1
                 if [ "$LOW_VBAT_HOLD" -eq 0 ] || [ $((NOW_TS - LOW_VBAT_ALERT_TS)) -ge 10 ]; then
                     LOW_VBAT_HOLD=1
                     LOW_VBAT_ALERT_TS="$NOW_TS"
-                    log "WARNING: EMERGENCY LOW BATTERY hold active (true soc=0%, reporting 1% while charging: vbat=${VBAT}mV vocv=${VOCV}mV vbus=${VBUS}mV ibat=${REPORT_IBAT}mA)"
+                    log "WARNING: EMERGENCY LOW BATTERY hold active (true soc=0%, reporting 1%: vbat=${VBAT}mV vocv=${VOCV}mV vbus=${VBUS}mV ibat=${REPORT_IBAT}mA)"
                     if [ "$WATCHDOG_TRIP" -eq 0 ]; then
                         notify_fault "EMERGENCY LOW BATTERY" "EMERGENCY LOW BATTERY (below 0%: vbat=${VBAT}mV vocv=${VOCV}mV ibat=${REPORT_IBAT}mA)! Please plug into a fast wall charger — reporting 1% only so charging can recover!"
                         (cmd vibrator_manager synced oneshot 500 >/dev/null 2>&1 || true) &
                     fi
                 fi
             else
-                # Unplugged while still below 3350mV: release hold and allow safe 0% shutdown
-                LOW_VBAT_HOLD=0
-                SMOOTH_SOC=0
+                # Below 3.0V AND unplugged (VBUS < 4300mV): debounce 3 ticks before allowing 0% shutdown
+                CRIT_UV_CNT=$((CRIT_UV_CNT + 1))
+                if [ "$CRIT_UV_CNT" -ge 3 ]; then
+                    LOW_VBAT_HOLD=0
+                    SMOOTH_SOC=0
+                    log "CRITICAL UNDERVOLTAGE (<3.0V unplugged x${CRIT_UV_CNT}): releasing 1% hold -> 0% shutdown (vbat=${VBAT}mV vocv=${VOCV}mV vbus=${VBUS}mV)"
+                else
+                    SMOOTH_SOC=1
+                fi
             fi
         else
+            CRIT_UV_CNT=0
             if [ "$SMOOTH_SOC" -lt 1 ] && [ "$VOCV" -ge 3350 ]; then
                 SMOOTH_SOC=1
             elif [ "$SMOOTH_SOC" -gt 100 ]; then
