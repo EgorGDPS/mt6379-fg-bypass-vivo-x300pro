@@ -54,13 +54,15 @@ log() {
 }
 
 notify_fault() {
-    am broadcast -n com.egorf.mt6379diag/.FaultReceiver \
+    am broadcast --receiver-foreground --include-stopped-packages \
+        -n com.egorf.mt6379diag/.FaultReceiver \
         -a com.egorf.mt6379diag.ACTION_FAULT \
         --es fault "$1" --es detail "$2" >/dev/null 2>&1 &
 }
 
 notify_cleared() {
-    am broadcast -n com.egorf.mt6379diag/.FaultReceiver \
+    am broadcast --receiver-foreground --include-stopped-packages \
+        -n com.egorf.mt6379diag/.FaultReceiver \
         -a com.egorf.mt6379diag.ACTION_CLEARED \
         --es fault "OK" --es detail "$1" >/dev/null 2>&1 &
 }
@@ -127,33 +129,42 @@ apply_emergency_throttle() {
         THROTTLE_ACTIVE=1
         PREV_LOW_POWER=$(settings get global low_power 2>/dev/null)
         [ "$PREV_LOW_POWER" != "1" ] && settings put global low_power 1 >/dev/null 2>&1 &
-        log "WARNING: Emergency limp-mode throttle ENABLED (CPU 300-500MHz, screen dimmed, battery saver ON)"
+        log "WARNING: Emergency limp-mode throttle ENABLED (CPU 300MHz + cpu4-7 offline + GPU 26MHz OPP56 + dim + battery saver)"
     fi
+    # Offline big/prime cores (cpu4..cpu7)
+    for c in 4 5 6 7; do
+        [ -w "/sys/devices/system/cpu/cpu${c}/online" ] && echo 0 > "/sys/devices/system/cpu/cpu${c}/online" 2>/dev/null
+    done
+    # Clamp all CPU clusters to 300 MHz
     for p in /sys/devices/system/cpu/cpufreq/policy*; do
         [ -w "$p/scaling_max_freq" ] || continue
-        case "$p" in
-            */policy0) echo 500000 > "$p/scaling_max_freq" 2>/dev/null ;;
-            *)         echo 300000 > "$p/scaling_max_freq" 2>/dev/null ;;
-        esac
+        echo 300000 > "$p/scaling_max_freq" 2>/dev/null
     done
-    # Clamp screen backlight to low dim level (~5%) while screen is on
+    # Lock GPU to lowest OPP (index 56 = 26 MHz on MT6993)
+    [ -w /proc/gpufreqv2/fix_target_opp_index ] && echo 56 > /proc/gpufreqv2/fix_target_opp_index 2>/dev/null
+    # Clamp screen backlight to very dim (~3%) while screen is on
     bl_now=$(read_int "$BL_FILE" 0)
-    if [ "$bl_now" -gt 1200 ] && [ -w "$BL_FILE" ]; then
-        echo 800 > "$BL_FILE" 2>/dev/null
+    if [ "$bl_now" -gt 800 ] && [ -w "$BL_FILE" ]; then
+        echo 500 > "$BL_FILE" 2>/dev/null
     fi
 }
 
 release_emergency_throttle() {
+    # Bring big/prime cores back online first so their cpufreq policies exist
+    for c in 4 5 6 7; do
+        [ -w "/sys/devices/system/cpu/cpu${c}/online" ] && echo 1 > "/sys/devices/system/cpu/cpu${c}/online" 2>/dev/null
+    done
     for p in /sys/devices/system/cpu/cpufreq/policy*; do
         [ -w "$p/scaling_max_freq" ] && [ -r "$p/cpuinfo_max_freq" ] || continue
         cat "$p/cpuinfo_max_freq" > "$p/scaling_max_freq" 2>/dev/null
     done
+    [ -w /proc/gpufreqv2/fix_target_opp_index ] && echo -1 > /proc/gpufreqv2/fix_target_opp_index 2>/dev/null
     if [ "$THROTTLE_ACTIVE" -eq 1 ]; then
         THROTTLE_ACTIVE=0
         if [ "$PREV_LOW_POWER" != "1" ]; then
             settings put global low_power 0 >/dev/null 2>&1 &
         fi
-        log "Emergency limp-mode throttle RELEASED (full CPU/screen performance restored)"
+        log "Emergency limp-mode throttle RELEASED (full CPU/GPU/screen performance restored)"
     fi
 }
 
@@ -231,6 +242,7 @@ log "Starting MT6379 fuel gauge bypass daemon (v3.8 — hybrid coulomb counter +
         tries=$((tries + 1))
     done
     pm grant com.egorf.mt6379diag android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+    cmd deviceidle whitelist +com.egorf.mt6379diag >/dev/null 2>&1 || true
 ) &
 APP_UID=$(awk '$1 == "com.egorf.mt6379diag" {print $2; exit}' /data/system/packages.list 2>/dev/null)
 if [ -n "$APP_UID" ]; then
@@ -618,7 +630,7 @@ while true; do
                 CRIT_UV_CNT=0
                 SMOOTH_SOC=1
                 apply_emergency_throttle
-                if [ "$LOW_VBAT_HOLD" -eq 0 ] || [ $((NOW_TS - LOW_VBAT_ALERT_TS)) -ge 10 ]; then
+                if [ "$LOW_VBAT_HOLD" -eq 0 ] || [ $((NOW_TS - LOW_VBAT_ALERT_TS)) -ge 20 ]; then
                     LOW_VBAT_HOLD=1
                     LOW_VBAT_ALERT_TS="$NOW_TS"
                     log "WARNING: EMERGENCY LOW BATTERY hold active (true soc=0%, reporting 1% + limp-mode throttle: vbat=${VBAT}mV vocv=${VOCV}mV vbus=${VBUS}mV ibat=${REPORT_IBAT}mA)"

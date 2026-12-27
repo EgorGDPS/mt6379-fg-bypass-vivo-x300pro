@@ -75,10 +75,13 @@ public class FaultReceiver extends BroadcastReceiver {
                             } catch (Throwable ignored) {}
                         }
                     }
-                    tg = new ToneGenerator(AudioManager.STREAM_ALARM, 85);
+                    tg = new ToneGenerator(AudioManager.STREAM_ALARM, 90);
+                    Thread.sleep(120);
                     for (int i = 0; i < 3; i++) {
-                        tg.startTone(ToneGenerator.TONE_SUP_ERROR, 260);
-                        Thread.sleep(360);
+                        tg.startTone(ToneGenerator.TONE_SUP_ERROR, 220);
+                        Thread.sleep(250);
+                        tg.stopTone();
+                        if (i < 2) Thread.sleep(220);
                     }
                 } catch (Throwable ignored) {
                 } finally {
