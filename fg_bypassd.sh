@@ -40,6 +40,10 @@ ADC_STALE_SEC=15      # If no valid/fresh VBAT read for >=15s -> spam 5s -> cut 
 ADC_RETRY_COUNT=20    # 20 x 0.25s = 5s spam retry
 SIM_STALE_FILE="/data/adb/mt6379_sim_stale"
 Q_STATE_FILE="/data/adb/mt6379_q_uah"
+CYCLE_STATE_FILE="/data/adb/mt6379_cycles"
+CYCLE_SEED_FILE="/data/adb/mt6379_cycles_seed"
+CHG_ACCUM_FILE="/data/adb/mt6379_chg_uah"
+CYCLE_CFG_FILE="$MODDIR/cycles.txt"
 BL_FILE="/sys/class/leds/lcd-backlight/brightness"
 BL_MAX_FILE="/sys/class/leds/lcd-backlight/max_brightness"
 FCC_UAH=6510000       # 6510 mAh BB20 typical capacity in uAh
@@ -97,6 +101,25 @@ read_int() {
         ''|*[!0-9-]*) echo "$2" ;;
         *) echo "$val" ;;
     esac
+}
+
+read_cycle_cfg() {
+    [ -r "$CYCLE_CFG_FILE" ] || return 0
+    val=$(grep -v '^[[:space:]]*#' "$CYCLE_CFG_FILE" 2>/dev/null | tr -d '\r \t' | grep -m1 -v '^$')
+    case "$val" in
+        ''|*[!0-9]*) echo "" ;;
+        *) echo "$val" ;;
+    esac
+}
+
+sync_cycle_sysfs() {
+    cyc="$1"
+    [ -w /sys/class/power_supply/fg_sh366101/cycle_count ] && echo "$cyc" > /sys/class/power_supply/fg_sh366101/cycle_count 2>/dev/null
+    [ -w /sys/class/cms_class/battery_health_cyclecount ] && echo "$cyc" > /sys/class/cms_class/battery_health_cyclecount 2>/dev/null
+    # fuelsummary/fixed_cycle requires >0 to override cycle_show (-1 -> "Calibrating" in Settings)
+    fcyc="$cyc"
+    [ "$fcyc" -lt 1 ] && fcyc=1
+    [ -w /sys/class/fuelsummary/fixed_cycle ] && echo "$fcyc" > /sys/class/fuelsummary/fixed_cycle 2>/dev/null
 }
 
 vote_force() {
@@ -162,7 +185,7 @@ ocv_to_soc() {
     fi
 }
 
-log "Starting MT6379 fuel gauge bypass daemon (v3.5 — hybrid coulomb counter + FlashCharge + stale ADC guard + emergency low-battery 1% charge hold)..."
+log "Starting MT6379 fuel gauge bypass daemon (v3.6 — hybrid coulomb counter + FlashCharge + stale ADC guard + emergency low-battery 1% charge hold + battery health/cycle tracking)..."
 
 # Auto-grant notifications and silent Magisk root (policy=2, notification=0) to bundled MT6379 Diag app
 pm grant com.egorf.mt6379diag android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
@@ -223,6 +246,26 @@ ADC_STALE_FAULT=0
 LOW_VBAT_HOLD=0
 LOW_VBAT_ALERT_TS=0
 TICK=0
+
+# Persistent battery cycle tracking + optional cycles.txt seed override
+SEED_CYCLES=$(read_cycle_cfg)
+PREV_SEED=$(read_int "$CYCLE_SEED_FILE" -1)
+CYCLE_CNT=$(read_int "$CYCLE_STATE_FILE" -1)
+CHG_ACCUM_UAH=$(read_int "$CHG_ACCUM_FILE" 0)
+[ "$CHG_ACCUM_UAH" -lt 0 ] && CHG_ACCUM_UAH=0
+if [ -n "$SEED_CYCLES" ] && { [ "$CYCLE_CNT" -lt 0 ] || [ "$SEED_CYCLES" != "$PREV_SEED" ]; }; then
+    CYCLE_CNT="$SEED_CYCLES"
+    CHG_ACCUM_UAH=0
+    echo "$CYCLE_CNT" > "$CYCLE_STATE_FILE" 2>/dev/null
+    echo "$CHG_ACCUM_UAH" > "$CHG_ACCUM_FILE" 2>/dev/null
+    echo "$SEED_CYCLES" > "$CYCLE_SEED_FILE" 2>/dev/null
+    log "Applied cycle seed from cycles.txt: cycle=$CYCLE_CNT"
+elif [ "$CYCLE_CNT" -lt 0 ]; then
+    CYCLE_CNT=0
+    echo "$CYCLE_CNT" > "$CYCLE_STATE_FILE" 2>/dev/null
+fi
+sync_cycle_sysfs "$CYCLE_CNT"
+log "Battery cycle tracking active: cycle=$CYCLE_CNT accum=$((CHG_ACCUM_UAH / 1000))mAh"
 
 read_cpu_stat() {
     awk '/^cpu / {
@@ -476,6 +519,19 @@ while true; do
             fi
             Q_UAH=$((Q_UAH + DELTA_UAH))
 
+            # Accumulate positive charge toward battery cycle count (1 cycle = FCC_UAH)
+            if [ "$DELTA_UAH" -gt 0 ]; then
+                CHG_ACCUM_UAH=$((CHG_ACCUM_UAH + DELTA_UAH))
+                while [ "$CHG_ACCUM_UAH" -ge "$FCC_UAH" ]; do
+                    CHG_ACCUM_UAH=$((CHG_ACCUM_UAH - FCC_UAH))
+                    CYCLE_CNT=$((CYCLE_CNT + 1))
+                    echo "$CYCLE_CNT" > "$CYCLE_STATE_FILE" 2>/dev/null
+                    echo "$CHG_ACCUM_UAH" > "$CHG_ACCUM_FILE" 2>/dev/null
+                    sync_cycle_sysfs "$CYCLE_CNT"
+                    log "Battery cycle incremented -> $CYCLE_CNT"
+                done
+            fi
+
             # OCV complementary correction: skip fast pull during high-current FlashCharge
             ERR_UAH=$((OCV_UAH - Q_UAH))
             CC_SOC_NOW=$(( (Q_UAH + 32550) / 65100 ))
@@ -543,13 +599,15 @@ while true; do
         [ -w "$KMOD_PARAMS/ext_soc" ] && echo "$SMOOTH_SOC" > "$KMOD_PARAMS/ext_soc" 2>/dev/null
         if [ $((TICK % 6)) -eq 0 ]; then
             echo "$Q_UAH" > "$Q_STATE_FILE" 2>/dev/null
+            echo "$CHG_ACCUM_UAH" > "$CHG_ACCUM_FILE" 2>/dev/null
+            sync_cycle_sysfs "$CYCLE_CNT"
         fi
     fi
 
     TICK=$((TICK + 1))
     if [ "$TICK" -eq 1 ] || [ $((TICK % 20)) -eq 0 ]; then
         BAT_UV=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)
-        log "state=$WATCHDOG_REASON eng=$ENGINE vbus=${VBUS}mV vbat=${VBAT}mV vocv=${VOCV}mV bat_psy=${BAT_UV}uV ibus=${IBUS}mA ibat=${REPORT_IBAT}mA(chg=${IBAT_BUCK}+${IBAT_CP} disch=${EST_DISCH_MA} bl=${BL_CUR} cpu=${CPU_BUSY_PCT}%) tbat=${TBAT} die=${DIE_C}C q=$((Q_UAH / 1000))mAh soc=${SMOOTH_SOC}%(ocv=${RAW_SOC}%)"
+        log "state=$WATCHDOG_REASON eng=$ENGINE vbus=${VBUS}mV vbat=${VBAT}mV vocv=${VOCV}mV bat_psy=${BAT_UV}uV ibus=${IBUS}mA ibat=${REPORT_IBAT}mA(chg=${IBAT_BUCK}+${IBAT_CP} disch=${EST_DISCH_MA} bl=${BL_CUR} cpu=${CPU_BUSY_PCT}%) tbat=${TBAT} die=${DIE_C}C q=$((Q_UAH / 1000))mAh soc=${SMOOTH_SOC}%(ocv=${RAW_SOC}%) cyc=${CYCLE_CNT}"
     fi
 
     if [ "$VBUS" -ge 4300 ] || [ "$WATCHDOG_TRIP" -eq 1 ]; then

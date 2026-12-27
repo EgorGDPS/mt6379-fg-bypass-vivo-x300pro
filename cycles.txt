@@ -1,0 +1,6 @@
+# Starting battery cycle count for MT6379 Fuel Gauge Bypass.
+# - Leave as "auto" to keep your live tracked count (starts at 0 on fresh install).
+# - Replace "auto" with a number (e.g. 25) to set/override your cycle count.
+#   You can edit this file inside the flashable zip before flashing, or directly at
+#   /data/adb/modules/mt6379_fg_bypass/cycles.txt and reboot.
+auto
